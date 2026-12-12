@@ -1,0 +1,15 @@
+*
+!app
+!artisan
+!bootstrap
+!composer.json
+!composer.lock
+!config
+!database
+!routes
+!storage
+!tests
+bootstrap/cache/*.php
+storage/logs/*.log
+database/*.csv
+!database/demo.csv
