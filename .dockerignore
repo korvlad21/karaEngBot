@@ -7,11 +7,14 @@
 !config
 !database
 !docker/bot.conf
+!public/.htaccess
 !public/index.php
 !routes
 !storage
 !tests
 bootstrap/cache/*.php
+storage/framework/**
+!storage/framework/**/.gitignore
 storage/logs/*.log
 database/*.csv
 !database/demo.csv

@@ -17,7 +17,17 @@ Compose поднимает MySQL 5.7.44, ждёт готовности базы 
 
 Внутри сети Docker MySQL доступен по адресу `mysql:3306`, база `kara_eng`, пользователь `kara`, временный пароль `kara_local`. MySQL сохраняет данные в томе `mysql_data`. Переменные для создания пользователя и базы MySQL применяются при первой инициализации тома. Для кеша и блокировок задайте `CACHE_STORE=database` в `.env`, в том числе при обновлении старой установки.
 
-Для проверки без Telegram после запуска сервисов выполните
+## Apache и журналы Laravel
+
+На виртуальном хостинге направьте `public_html` на каталог `public` проекта. Перенесите и скрытый файл `public/.htaccess`. Он направляет запросы к `/telegram/webhook` в `index.php`. Для этого Apache нужны `mod_rewrite` и разрешение на правила перезаписи в `.htaccess`. Проверьте, что PHP может писать в `bootstrap/cache`, `storage/logs`, `storage/framework/cache/data`, `storage/framework/sessions` и `storage/framework/views`.
+
+С настройками из `.env.example` Laravel пишет ошибки уровня `error` и выше в `storage/logs/laravel-YYYY-MM-DD.log`. При ротации остаются последние 7 дневных файлов. Для существующего `.env` задайте `LOG_CHANNEL=daily`, `LOG_LEVEL=error` и `LOG_DAILY_DAYS=7`.
+
+В Docker журналы Laravel сохраняются в томе `bot_logs` при пересоздании контейнера. Список файлов доступен командой `docker compose exec bot ls -lt storage/logs`. Вывод Apache доступен через `docker compose logs -f bot`.
+
+## Проверка без Telegram
+
+После запуска сервисов выполните
 
 ```sh
 docker compose run --rm --no-deps bot php tests/smoke.php

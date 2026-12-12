@@ -9,6 +9,7 @@ RUN composer dump-autoload --no-dev --optimize
 
 FROM php:8.5-apache
 RUN docker-php-ext-install pdo_mysql && sed -i 's/^Listen 80$/Listen 8080/' /etc/apache2/ports.conf
+RUN a2enmod rewrite
 COPY docker/bot.conf /etc/apache2/sites-available/000-default.conf
 WORKDIR /app
 COPY --from=build /app /app
