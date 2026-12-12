@@ -3,6 +3,7 @@
 use App\Player;
 use App\Quiz;
 use App\Reports;
+use Illuminate\Cache\DatabaseStore;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Contracts\Http\Kernel as HttpKernel;
 use Illuminate\Http\Request;
@@ -25,11 +26,14 @@ function check(bool $valid, string $reason): void
 }
 
 check($app->environment('local'), 'Тест предназначен для локального окружения.');
+check(Cache::getStore() instanceof DatabaseStore && DB::connection()->getDriverName() === 'mysql',
+    'Для теста требуется кеш в MySQL.');
 check(DB::table('words')->count() >= 12, 'Загрузите минимум 12 слов.');
 $chat = random_int(10000000000, 99999999999);
 $token = 'test-'.bin2hex(random_bytes(12));
 $secret = bin2hex(random_bytes(32));
 $botKey = 'telegram:'.hash('sha256', $token);
+$prefix = Cache::getPrefix().$botKey;
 config([
     'telegram.token' => $token,
     'telegram.webhook_secret' => $secret,
@@ -84,7 +88,22 @@ try {
     check(postUpdate([], $secret) === 400, 'Принято обновление без ID.');
     check(postUpdate(['update_id' => 2], $secret) === 204, 'Не пропущено служебное обновление.');
     check(!$sent && !Player::find($chat), 'Посторонний запрос изменил игру.');
+
+    $lock = Cache::lock("$botKey:chat:$chat", 120);
+    check($lock->get(), 'Не удалось занять чат.');
+    $lockRow = DB::table('cache_locks')->where('key', "$prefix:chat:$chat");
+    check($lockRow->value('owner') === $lock->owner(), 'Нет блокировки в MySQL.');
+    check(postUpdate($start, $secret) === 503 && !$sent && !Player::find($chat),
+        'Параллельный запрос прошёл при занятом чате.');
+    $lockRow->update(['expiration' => time() - 1]);
+    Cache::put("$botKey:update:0", [], 60);
+    $expired = DB::table('cache')->where('key', "$prefix:update:0");
+    $expired->update(['expiration' => time() - 1]);
     check(postUpdate($start, $secret) === 204, 'Не обработан /start.');
+    check(!$lockRow->exists() && !$expired->exists(), 'Остались блокировка или просроченная запись.');
+    $expiration = DB::table('cache')->where('key', "$prefix:update:1")->value('expiration');
+    check($expiration > time() + 86390 && $expiration <= time() + 86400
+        && Cache::get("$botKey:update:1") === [], 'Не сохранена суточная отметка об отправке.');
     check(postUpdate($start, $secret) === 204 && count($sent) === 1, 'Повторная отправка /start.');
     $keyboard = $sent[0]['reply_markup']['keyboard'];
     check(count($keyboard) === 4 && count(array_merge(...$keyboard)) === 12, 'Ожидалось 12 кнопок.');
@@ -100,8 +119,12 @@ try {
     $failNext = true;
     check(postUpdate($answer, $secret) === 503, 'Потеряна ошибка Telegram API.');
     check(postUpdate($answer, $secret) === 503 && count($sent) === 1, 'Игнорируется retry_after.');
-    Cache::forget("$botKey:retry:$chat");
+    check(count(Cache::get("$botKey:update:3")) === 1, 'Потерян неотправленный ответ.');
+    $cooldown = DB::table('cache')->where('key', "$prefix:retry:$chat");
+    check($cooldown->value('expiration') > time(), 'Не сохранён срок ограничения Telegram.');
+    $cooldown->update(['expiration' => time() - 1]);
     check(postUpdate($answer, $secret) === 204 && count($sent) === 2, 'Нет повторной отправки.');
+    check(!$cooldown->exists() && Cache::get("$botKey:update:3") === [], 'Не завершена повторная отправка.');
     check($quiz->handle(3, $message) === [$sent[1]['text'], $sent[1]['reply_markup']['keyboard']],
         'Повтор обновления изменил вопрос.');
     check($player->refresh()->total_count === 1, 'Ответ учтён дважды.');
@@ -144,11 +167,7 @@ try {
         && $sent[4]['text'] === 'Вам недоступен бот.', 'Администратор обошёл пустой список доступа.');
     $message['from']['id']++;
     check(str_contains($reports->handle($message), 'администратору'), 'Отчёт доступен без прав.');
-    echo 'OK — Laravel '.$app->version().', PHP '.PHP_VERSION.', MySQL '.DB::selectOne('SELECT VERSION() AS v')->v.", Redis, webhook, 100 ответов и отчёты.\n";
+    echo 'OK — Laravel '.$app->version().', PHP '.PHP_VERSION.', MySQL '.DB::selectOne('SELECT VERSION() AS v')->v.", кеш, блокировки, webhook, 100 ответов и отчёты.\n";
 } finally {
     DB::rollBack();
-    Cache::forget("$botKey:retry:$chat");
-    foreach ([1, 3, 111, 112, 113] as $id) {
-        Cache::forget("$botKey:update:$id");
-    }
 }

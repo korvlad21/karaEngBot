@@ -13,9 +13,9 @@ docker compose up -d --build
 docker compose logs -f bot
 ```
 
-Compose поднимает MySQL 5.7.44 и Redis 7, ждёт их готовности и применяет миграции. При `APP_ENV=local` в пустой словарь загружаются 30 слов из `database/demo.csv`. Сервер слушает `127.0.0.1:8080`. Порт на хосте задаётся через `BOT_PORT`. Пока токен или секрет не настроен, webhook возвращает HTTP 503.
+Compose поднимает MySQL 5.7.44, ждёт готовности базы и применяет миграции. При `APP_ENV=local` в пустой словарь загружаются 30 слов из `database/demo.csv`. Сервер слушает `127.0.0.1:8080`. Порт на хосте задаётся через `BOT_PORT`. Пока токен или секрет не настроен, webhook возвращает HTTP 503.
 
-Внутри сети Docker MySQL доступен по адресу `mysql:3306`, база `kara_eng`, пользователь `kara`, временный пароль `kara_local`. Redis работает по адресу `redis:6379` без пароля. Порты доступны внутри сети Compose. MySQL сохраняет данные в томе `mysql_data`. Переменные для создания пользователя и базы MySQL применяются при первой инициализации тома.
+Внутри сети Docker MySQL доступен по адресу `mysql:3306`, база `kara_eng`, пользователь `kara`, временный пароль `kara_local`. MySQL сохраняет данные в томе `mysql_data`. Переменные для создания пользователя и базы MySQL применяются при первой инициализации тома. Для кеша и блокировок задайте `CACHE_STORE=database` в `.env`, в том числе при обновлении старой установки.
 
 Для проверки без Telegram после запуска сервисов выполните
 
@@ -23,7 +23,7 @@ Compose поднимает MySQL 5.7.44 и Redis 7, ждёт их готовно
 docker compose run --rm --no-deps bot php tests/smoke.php
 ```
 
-Проверка имитирует регистрацию webhook и отправку ответов, проверяет секрет, повторную доставку, 100 ответов и отчёты. Две записи с кодом 429 во время теста ожидаемы — так проверяется пауза после ограничения частоты запросов. Тест откатывает записи в MySQL. Остановить локальное окружение можно командой `docker compose down`.
+Проверка имитирует регистрацию webhook и отправку ответов, проверяет секрет, блокировку чата, очистку кеша, повторную доставку, 100 ответов и отчёты. Две записи с кодом 429 во время теста ожидаемы — так проверяется пауза после ограничения частоты запросов. Тест откатывает записи в MySQL. Остановить локальное окружение можно командой `docker compose down`.
 
 ## Подключение Telegram
 
@@ -48,7 +48,66 @@ docker compose exec bot php artisan bot:webhook
 
 Отправьте `/start`, выберите перевод на клавиатуре. Команда `/repeat` восстанавливает сообщение и клавиатуру. Бот выбирает до 12 слов с учётом предыдущих ответов и случайно меняет направление перевода. Через 100 ответов показывает рейтинг и список ошибок. Отчёты доступны в личном чате по командам `/help_admin`, `/stats`, `/wrong_words`, `/problem_words` и `/user_errors ID`.
 
-В MySQL хранятся словарь, состояние тренировки и счётчики по паре `chat_id` и `word_id`. У каждого чата своя тренировка, в групповом чате прогресс общий. Redis на сутки запоминает обработанные `update_id` и неотправленные части ответа для повторной доставки.
+## Схема MySQL
+
+```mermaid
+erDiagram
+    players ||--o{ word_stats : chat_id
+    words ||--o{ word_stats : word_id
+    players {
+        bigint chat_id PK
+        varchar username
+        bigint total_count
+        bigint total_true
+        smallint cycle_true
+        json mistakes
+        json question
+        text last_message
+        bigint last_update
+    }
+    words {
+        bigint id PK
+        varchar eng
+        varchar rus
+        varchar tran
+    }
+    word_stats {
+        bigint chat_id PK, FK
+        bigint word_id PK, FK
+        bigint win
+        bigint los
+        text last_wrong_answer
+        varchar correct_answer
+        varchar question_type
+        datetime last_error_at
+    }
+    cache {
+        varchar key PK
+        mediumtext value
+        bigint expiration
+    }
+    cache_locks {
+        varchar key PK
+        varchar owner
+        bigint expiration
+    }
+    migrations {
+        int id PK
+        varchar migration
+        int batch
+    }
+```
+
+Одна строка `players` соответствует чату. В группе прогресс общий. В словаре `words` уникальна пара `(eng, rus)`. Для каждого сочетания чата и слова в `word_stats` хранится одна строка со счётчиками и подробностями последней ошибки. При удалении чата или слова MySQL каскадно удаляет связанные строки статистики. Ссылка на текущее слово в `players.question.word_id` хранится внутри JSON и проверяется приложением.
+
+### Обработка webhook
+
+1. Laravel занимает блокировку чата в `cache_locks` на срок до 120 секунд. Если чат занят, обработчик возвращает HTTP 503 для повторной доставки. При завершении обработчик освобождает блокировку.
+2. Для нового `update_id` бот в одной транзакции сохраняет прогресс и список частей ответа в `cache`. После фиксации транзакции он вызывает Telegram API. Ключи содержат SHA-256 токена, чтобы разделять записи разных ботов.
+3. После отправки каждой части бот обновляет остаток. Пустой массив означает, что отправлять больше нечего. В течение 24 часов с последней записи повтор того же обновления использует сохранённый результат. При HTTP 429 отдельный ключ чата хранит запрет отправки на `retry_after` секунд.
+4. Laravel проверяет срок действия при чтении. При обработке текстового сообщения бот удаляет до 100 просроченных строк `cache` по индексу `expiration`. Время хранится в секундах Unix. Очистка всего кеша вручную удалит и отметки обновлений, и ожидающие отправки ответы.
+
+Служебные таблицы `cache`, `cache_locks` и журнал миграций Laravel `migrations` независимы от игровых таблиц. Например, для ответа «Вам недоступен бот» можно создать запись кеша без создания игрока.
 
 ## Импорт словаря
 
@@ -58,9 +117,9 @@ docker compose exec bot php artisan bot:webhook
 docker compose run --rm --no-deps -v "$PWD/words.csv:/tmp/words.csv:ro" bot php artisan words:import /tmp/words.csv
 ```
 
-## Продакшен с внешними сервисами
+## Продакшен с внешней MySQL
 
-На сервере создайте собственный `.env` из `.env.example`. Задайте `APP_ENV=production`, `APP_DEBUG=false`, отдельный `APP_KEY` и настройки из раздела «Подключение Telegram». Заполните `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`, `DB_PASSWORD` для выделенной базы Laravel. Укажите доступные из контейнера `REDIS_HOST`, `REDIS_PORT`, `REDIS_USERNAME`, `REDIS_PASSWORD`, `REDIS_CACHE_DB` и уникальный `REDIS_PREFIX`. Для Redis с одной базой задайте `REDIS_CACHE_DB=0`.
+На сервере создайте собственный `.env` из `.env.example`. Задайте `APP_ENV=production`, `APP_DEBUG=false`, отдельный `APP_KEY` и настройки из раздела «Подключение Telegram». Укажите `DB_CONNECTION=mysql`, `CACHE_STORE=database` и заполните `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`, `DB_PASSWORD` для доступной из контейнера выделенной базы Laravel.
 
 Конфигурация `compose.prod.yaml` запускает только бота. При первом развёртывании подготовьте словарь и примените миграции до запуска процесса.
 
@@ -72,4 +131,4 @@ docker compose -f compose.prod.yaml up -d --force-recreate
 docker compose -f compose.prod.yaml exec bot php artisan bot:webhook
 ```
 
-После изменения подключений повторите последнюю команду. Схема прогресса отличается от Go-версии. Импорт CSV переносит только словарь.
+После изменения настроек базы пересоздайте контейнер командой `docker compose -f compose.prod.yaml up -d --force-recreate`. Схема прогресса отличается от Go-версии. Импорт CSV переносит только словарь.

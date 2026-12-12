@@ -5,8 +5,7 @@
     "require": {
         "php": "~8.5.0",
         "ext-pdo_mysql": "*",
-        "laravel/framework": "^13.0",
-        "predis/predis": "^3.0"
+        "laravel/framework": "^13.0"
     },
     "autoload": {
         "psr-4": {

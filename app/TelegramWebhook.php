@@ -4,6 +4,7 @@ namespace App;
 
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Symfony\Component\HttpFoundation\Response;
 use Throwable;
@@ -59,26 +60,36 @@ class TelegramWebhook
 
     private function reply(string $key, int $id, array $message): void
     {
+        // Уникальные update_id редко читаются повторно, поэтому удаляем истёкшие записи порциями.
+        DB::table('cache')->where('expiration', '<=', now()->timestamp)
+            ->orderBy('expiration')->limit(100)->delete();
+
+        // Фиксируем прогресс и подготовленный ответ вместе, до обращения к Telegram.
+        $pending = DB::transaction(fn () => Cache::remember(
+            $key, self::UPDATE_TTL, fn () => $this->prepareReply($id, $message)
+        ), 3);
+
         // При повторной доставке продолжаем с неотправленной части. Пустой массив означает успех.
-        $pending = Cache::remember($key, self::UPDATE_TTL, function () use ($id, $message) {
-            if (!in_array((string) $message['from']['id'], config('telegram.ids'), true)) {
-                return [['Вам недоступен бот.', []]];
-            }
-
-            $report = $this->reports->handle($message);
-            [$text, $buttons] = $report === null ? $this->quiz->handle($id, $message) : [$report, []];
-            $chunks = mb_str_split($text, 4000);
-            $parts = [];
-            foreach ($chunks as $index => $chunk) {
-                $parts[] = [$chunk, $index === array_key_last($chunks) ? $buttons : []];
-            }
-            return $parts;
-        });
-
         while ($pending) {
             [$text, $buttons] = array_shift($pending);
             $this->telegram->send($message['chat']['id'], $text, $buttons);
             Cache::put($key, $pending, self::UPDATE_TTL);
         }
+    }
+
+    private function prepareReply(int $id, array $message): array
+    {
+        if (!in_array((string) $message['from']['id'], config('telegram.ids'), true)) {
+            return [['Вам недоступен бот.', []]];
+        }
+
+        $report = $this->reports->handle($message);
+        [$text, $buttons] = $report === null ? $this->quiz->handle($id, $message) : [$report, []];
+        $chunks = mb_str_split($text, 4000);
+        $parts = [];
+        foreach ($chunks as $index => $chunk) {
+            $parts[] = [$chunk, $index === array_key_last($chunks) ? $buttons : []];
+        }
+        return $parts;
     }
 }
