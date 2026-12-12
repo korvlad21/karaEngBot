@@ -6,6 +6,8 @@
 !composer.lock
 !config
 !database
+!docker/bot.conf
+!public/index.php
 !routes
 !storage
 !tests
